@@ -106,6 +106,7 @@ import {
   newAccountId,
   type StoredAccount,
 } from './account-store.js';
+import { resolveImportedProfile } from './profiles.js';
 
 /**
  * Active bonus / free-trial credits of a usage breakdown, summed. Upstream timestamps are
@@ -219,6 +220,7 @@ interface Hold {
 interface Slot {
   account: StoredAccount;
   manager: SingleTokenManager;
+  quotaCheckFailed?: boolean;
   /** Hard cooldown (credential): the account is out of rotation until then. */
   cooldownUntil: number;
   cooldownReason?: string;
@@ -246,6 +248,7 @@ export interface ThrottleView {
 
 export interface AccountView {
   id: string;
+  quotaCheckFailed?: boolean;
   name: string;
   enabled: boolean;
   source: AccountSource;
@@ -681,6 +684,7 @@ export class AccountPool implements TokenSource {
         email: s.account.email,
         subscription: s.account.subscription,
         quota: s.account.quota,
+        quotaCheckFailed: s.quotaCheckFailed,
         disabledReason: s.account.disabledReason,
         autoEnableAt: s.account.enabled ? undefined : s.account.autoEnableAt,
         status: !s.account.enabled ? 'disabled' : cooling ? 'cooling' : 'ok',
@@ -834,7 +838,7 @@ export class AccountPool implements TokenSource {
     });
   }
 
-  /** Add an account and verify it with one token refresh. Returns its id. */
+  /** Keep an imported account even when its initial quota check fails. */
   async addAccount(input: NewAccount): Promise<{ id: string; verified: boolean; error?: string }> {
     const id = newAccountId();
     const account: StoredAccount = {
@@ -858,11 +862,15 @@ export class AccountPool implements TokenSource {
     this.#slots.set(id, slot);
     try {
       await slot.manager.acquireContext();
-      await this.refreshAccount(id).catch(() => undefined);
-      return { id, verified: true };
     } catch (e) {
       this.#onRefreshFailure(slot, e);
       return { id, verified: false, error: e instanceof Error ? e.message : String(e) };
+    }
+    try {
+      await this.refreshAccount(id);
+      return { id, verified: true };
+    } catch {
+      return { id, verified: false, error: '账号已保存，额度查询失败，请稍后重试查额度' };
     }
   }
 
@@ -955,7 +963,14 @@ export class AccountPool implements TokenSource {
   ): Promise<StoredAccount['quota']> {
     const slot = this.#slots.get(id);
     if (!slot) throw new Error(`unknown pool account: ${id}`);
-    const raw = await slot.manager.getUsageLimits();
+    let raw: UsageLimitsResponse;
+    try {
+      raw = await slot.manager.getUsageLimits();
+      slot.quotaCheckFailed = undefined;
+    } catch (e) {
+      slot.quotaCheckFailed = true;
+      throw e;
+    }
     const b = raw.usageBreakdownList?.[0];
     const extra = extraQuotaOf(b);
     const now = opts?.now ?? Date.now();
@@ -1394,6 +1409,9 @@ export class AccountPool implements TokenSource {
         account.credentials,
         persistence,
         () => account.egress,
+        account.source === 'import'
+          ? (token, http) => resolveImportedProfile(token, account.startUrl, http)
+          : undefined,
       ),
       cooldownUntil: 0,
       lastPickedAt: 0,

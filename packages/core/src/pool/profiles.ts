@@ -1,11 +1,10 @@
 /**
- * Resolve the CodeWhisperer profile ARN of a freshly logged-in account.
+ * Resolve the CodeWhisperer profile ARN of a pool account.
  *
  * Builder ID accounts all share one fixed placeholder ARN (the value kiro-cli
  * itself stores after a Builder ID login). IAM Identity Center accounts have a
  * real profile per organisation, listed by `ListAvailableProfiles` in the
- * regions Kiro runs in. The chat path works without a profile ARN; only
- * GetUsageLimits (quota display) requires it, so a lookup failure is not fatal.
+ * regions Kiro runs in. Both management and chat requests may require it.
  */
 
 import axios from 'axios';
@@ -46,6 +45,29 @@ export async function resolveProfile(
   if (isBuilderIdStartUrl(startUrl)) {
     return { profileArn: BUILDER_ID_PROFILE_ARN, apiRegion: 'us-east-1' };
   }
+  return discoverProfile(accessToken, http);
+}
+
+/** Imports without a Start URL can belong to either kind of account. Only
+ * try the Builder ID default if the import doesn't identify an organisation.
+ * The token manager persists the candidate after a successful quota check. */
+export async function resolveImportedProfile(
+  accessToken: string,
+  startUrl: string | undefined,
+  http: EgressHttp,
+): Promise<ResolvedProfile> {
+  const profile = await discoverProfile(accessToken, http);
+  if (profile) return profile;
+  if (isBuilderIdStartUrl(startUrl)) {
+    return { profileArn: BUILDER_ID_PROFILE_ARN, apiRegion: 'us-east-1' };
+  }
+  throw new Error('无法获取组织的账号配置，请核对 Start URL 和登录信息后重试');
+}
+
+async function discoverProfile(
+  accessToken: string,
+  http: EgressHttp,
+): Promise<ResolvedProfile | undefined> {
   for (const { region, host } of PROFILE_REGIONS) {
     try {
       const arn = await listFirstProfile(accessToken, host, http);

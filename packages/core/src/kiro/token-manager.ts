@@ -456,6 +456,8 @@ function isCredentialPersistence(
 
 export type { CallContext } from './token-source.js';
 
+type AccountProfile = Required<Pick<KiroCredentials, 'profileArn' | 'apiRegion'>>;
+
 /**
  * 单凭据 Token 管理器。
  *
@@ -471,12 +473,19 @@ export class SingleTokenManager implements TokenSource {
   private _refreshLock: AsyncMutex;
   /** Egress of the pool account this credential belongs to (read live: the admin can move it). */
   private _egress: () => string | undefined;
+  /** Shared by concurrent quota, model and conversation requests. Keep an
+   * inferred profile out of token refresh write-backs until verified. */
+  private _candidate?: Promise<AccountProfile>;
 
   constructor(
     config: Config,
     credentials: KiroCredentials,
     source: SqliteCredentialSource | CredentialPersistence,
     egress: () => string | undefined = () => undefined,
+    private readonly resolveMissingProfile?: (
+      token: string,
+      http: EgressHttp,
+    ) => Promise<AccountProfile>,
   ) {
     this._config = config;
     this._credentials = { ...credentials };
@@ -541,6 +550,26 @@ export class SingleTokenManager implements TokenSource {
     const token = this._credentials.accessToken;
     if (!token) throw new Error('No access_token available after refresh');
 
+    if (!this._credentials.profileArn && this.resolveMissingProfile) {
+      this._candidate ??= this.resolveMissingProfile(token, this.http());
+      const pending = this._candidate;
+      let profile: AccountProfile;
+      try {
+        profile = await pending;
+      } catch (e) {
+        if (this._candidate === pending) this._candidate = undefined;
+        throw e;
+      }
+      // A forced refresh can replace the token while discovery is in flight.
+      if (this._credentials.accessToken !== token) return this.acquireContext();
+      const credentials = {
+        ...this._credentials,
+        profileArn: this._credentials.profileArn ?? profile.profileArn,
+        apiRegion: this._credentials.apiRegion ?? profile.apiRegion,
+      };
+      return { credentials, token, egress: this._egress() };
+    }
+
     return { credentials: { ...this._credentials }, token, egress: this._egress() };
   }
 
@@ -578,7 +607,20 @@ export class SingleTokenManager implements TokenSource {
    */
   async getUsageLimits(): Promise<UsageLimitsResponse> {
     const ctx = await this.acquireContext();
-    return await getUsageLimits(ctx.credentials, this._config, ctx.token, this.http());
+    const candidate = this._candidate;
+    try {
+      const usage = await getUsageLimits(ctx.credentials, this._config, ctx.token, this.http());
+      if (candidate && candidate === this._candidate && !this._credentials.profileArn) {
+        this._credentials.profileArn = ctx.credentials.profileArn;
+        this._credentials.apiRegion = ctx.credentials.apiRegion;
+        this._candidate = undefined;
+        this.persistRefreshedCredentials();
+      }
+      return usage;
+    } catch (e) {
+      if (candidate === this._candidate) this._candidate = undefined;
+      throw e;
+    }
   }
 
   /** 当前凭据能用的模型(上游 id)。先确保 token 新鲜。 */
@@ -622,6 +664,7 @@ export class SingleTokenManager implements TokenSource {
     }
 
     this._credentials = { ...newCreds };
+    this._candidate = undefined;
     this._source = newSource;
     this.persistRefreshedCredentials();
   }

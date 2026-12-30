@@ -42,6 +42,7 @@ function credentials(id: string): KiroCredentials {
     expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
     clientId: 'cid',
     clientSecret: 'secret',
+    profileArn: 'arn-test',
     region: 'us-east-1',
   };
 }
